@@ -422,12 +422,29 @@ impl TaskTransform<Event> for ShardedReduce {
             .flatten()
             .fold(MAX_BATCH_DELAY, Duration::min);
 
-        tasks.spawn_timed(route(
-            self.reduce.group_by,
-            shards_senders,
-            max_batch_delay,
-            input_rx,
-        ));
+        // BENCH ONLY: picks the router, so that one binary runs every variant of the SMP A/B.
+        let router = std::env::var(bench::ROUTER_ENV_VAR).unwrap_or_default();
+        let max_batch_delay = std::env::var(bench::MAX_DELAY_ENV_VAR)
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map_or(max_batch_delay, Duration::from_millis);
+        info!(
+            message = "BENCH ONLY: sharded reduce router.",
+            router = %router,
+            max_batch_delay_ms = max_batch_delay.as_millis(),
+            shards = self.shards.get(),
+        );
+        let group_by = self.reduce.group_by;
+        match router.as_str() {
+            "chunks" => tasks.spawn_timed(bench::route_chunks(group_by, shards_senders, input_rx)),
+            "linger" => tasks.spawn_timed(bench::route_linger(
+                group_by,
+                shards_senders,
+                max_batch_delay,
+                input_rx,
+            )),
+            _ => tasks.spawn_timed(route(group_by, shards_senders, max_batch_delay, input_rx)),
+        };
 
         stream! {
             let mut output = std::pin::pin!(ReceiverStream::new(output_rx));
@@ -590,6 +607,86 @@ impl ShardBatches {
             .await
             .map(drop)
             .map_err(|_| ShardStopped)
+    }
+}
+
+/// BENCH ONLY: the other routers of the OPA-7179 SMP A/B.
+mod bench {
+    use super::*;
+
+    /// Picks the router: `chunks` (#27067's head), `linger`, or by default `route`.
+    pub(super) const ROUTER_ENV_VAR: &str = "VECTOR_BENCH_REDUCE_ROUTER";
+
+    /// Overrides the longest a partial batch waits, in milliseconds.
+    pub(super) const MAX_DELAY_ENV_VAR: &str = "VECTOR_BENCH_REDUCE_MAX_DELAY_MS";
+
+    /// The router of #27067's head: chunks of up to `BATCH_EVENTS` ready events, split across the
+    /// shards, so a shard gets about `BATCH_EVENTS / shards` events per batch.
+    pub(super) async fn route_chunks(
+        group_by: Vec<String>,
+        shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
+        input_rx: Pin<Box<dyn Stream<Item = Event> + Send>>,
+    ) {
+        let hasher = RandomState::new();
+        let mut input = input_rx.ready_chunks(BATCH_EVENTS);
+
+        while let Some(events) = input.next().await {
+            let mut per_shard: Vec<Vec<Event>> = vec![Vec::new(); shard_senders.len()];
+            for event in events {
+                let shard = shard_of(&hasher, &group_by, &event, shard_senders.len());
+                per_shard[shard].push(event);
+            }
+
+            let sends = shard_senders
+                .iter()
+                .zip(per_shard)
+                .filter(|(_, shard_batch)| !shard_batch.is_empty())
+                .map(|(shard_tx, shard_batch)| shard_tx.send(shard_batch));
+            if future::try_join_all(sends).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Approach 2 of OPA-7179: when the input has nothing ready, the partial batches keep waiting
+    /// for more events until `linger` after the first one, instead of leaving at once.
+    pub(super) async fn route_linger(
+        group_by: Vec<String>,
+        shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
+        linger: Duration,
+        mut input: Pin<Box<dyn Stream<Item = Event> + Send>>,
+    ) {
+        let hasher = RandomState::new();
+        let shards = shard_senders.len();
+        let mut batches = ShardBatches::new(shard_senders, linger);
+
+        loop {
+            let event = if let Some(event) = input.next().now_or_never() {
+                event
+            } else if let Some(oldest) = batches.oldest {
+                tokio::select! {
+                    event = input.next() => event,
+                    () = tokio::time::sleep_until(oldest + linger) => {
+                        if batches.send_partial().await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                input.next().await
+            };
+            let Some(event) = event else {
+                break;
+            };
+
+            let shard = shard_of(&hasher, &group_by, &event, shards);
+            if batches.push(shard, event).await.is_err() {
+                return;
+            }
+        }
+
+        _ = batches.send_partial().await;
     }
 }
 
@@ -1247,6 +1344,51 @@ mod test {
         fill_batch(&mut batches, 0).await;
         assert_eq!(receivers[0].try_recv().unwrap().len(), BATCH_EVENTS);
         assert_eq!(receivers[1].try_recv().unwrap().len(), 1);
+    }
+
+    /// BENCH ONLY: the other routers deliver every event, in arrival order within each group, with
+    /// an input that pauses between arrays.
+    #[tokio::test]
+    async fn bench_routers_deliver_every_event() {
+        for router in ["chunks", "linger"] {
+            let (input_tx, input_rx) = mpsc::channel(4);
+            let (senders, receivers) = shard_channels(8);
+            let input = ReceiverStream::new(input_rx).boxed();
+            let group_by = vec!["key".to_string()];
+            let delay = Duration::from_millis(5);
+            let router_task = match router {
+                "chunks" => tokio::spawn(bench::route_chunks(group_by, senders, input)),
+                _ => tokio::spawn(bench::route_linger(group_by, senders, delay, input)),
+            };
+            let collect = tokio::spawn(future::join_all(receivers.into_iter().map(|rx| {
+                ReceiverStream::new(rx)
+                    .flat_map(stream::iter)
+                    .collect::<Vec<_>>()
+            })));
+
+            for seq in 0..2_000 {
+                input_tx.send(keyed_event(seq % 37, seq)).await.unwrap();
+                if seq % 150 == 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            drop(input_tx);
+            router_task.await.unwrap();
+
+            let mut last_seq_by_key = HashMap::new();
+            let mut total = 0;
+            for events in collect.await.unwrap() {
+                for event in events {
+                    total += 1;
+                    let key = event.as_log()["key"].as_integer().unwrap();
+                    let seq = event.as_log()["seq"].as_integer().unwrap();
+                    if let Some(previous) = last_seq_by_key.insert(key, seq) {
+                        assert!(previous < seq, "{router}: out of order");
+                    }
+                }
+            }
+            assert_eq!(total, 2_000, "{router}: lost events");
+        }
     }
 
     #[tokio::test]

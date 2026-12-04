@@ -428,12 +428,29 @@ impl TaskTransform<Event> for ShardedReduce {
             .flatten()
             .fold(MAX_BATCH_DELAY, Duration::min);
 
-        tasks.spawn_timed(route(
-            self.reduce.group_by,
-            shards_senders,
-            max_batch_delay,
-            input_rx,
-        ));
+        // BENCH ONLY: picks the router, so that one binary runs both variants of the SMP A/B.
+        let router = std::env::var(bench::ROUTER_ENV_VAR).unwrap_or_default();
+        info!(
+            message = "BENCH ONLY: sharded reduce router.",
+            router = %router,
+            max_batch_delay_ms = max_batch_delay.as_millis(),
+            shards = self.shards.get(),
+        );
+        if router == "pause" {
+            tasks.spawn_timed(bench::route_pause(
+                self.reduce.group_by,
+                shards_senders,
+                max_batch_delay,
+                input_rx,
+            ));
+        } else {
+            tasks.spawn_timed(route(
+                self.reduce.group_by,
+                shards_senders,
+                max_batch_delay,
+                input_rx,
+            ));
+        }
 
         stream::select(
             ReceiverStream::new(output_rx),
@@ -517,6 +534,129 @@ impl Partitioner for ShardPartitioner {
         Ok(PartitionDecision::Route(
             (state.finish() as usize) % self.shards,
         ))
+    }
+}
+
+/// BENCH ONLY: the router of vectordotdev/vector#27346's first version (0358613c6b), for the SMP
+/// A/B against the merged `PartitionedBatcher` router. It routes with the same `ShardPartitioner`.
+///
+/// One batch per shard, sent at `BATCH_EVENTS` events. Every partial batch leaves as soon as the
+/// input has nothing ready; under sustained load, they also leave with the next full batch once
+/// the oldest has waited `max_batch_delay`.
+mod bench {
+    use futures::FutureExt as _;
+
+    use super::*;
+
+    pub(super) const ROUTER_ENV_VAR: &str = "VECTOR_BENCH_REDUCE_ROUTER";
+
+    pub(super) async fn route_pause(
+        group_by: Vec<OwnedTargetPath>,
+        shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
+        max_batch_delay: Duration,
+        mut input: Pin<Box<dyn Stream<Item = Event> + Send>>,
+    ) {
+        let partitioner = ShardPartitioner {
+            hasher: RandomState::new(),
+            group_by,
+            shards: shard_senders.len(),
+        };
+        let mut batches = ShardBatches::new(shard_senders, max_batch_delay);
+
+        loop {
+            let event = if let Some(event) = input.next().now_or_never() {
+                event
+            } else {
+                // Nothing is ready: send the partial batches instead of holding them while waiting.
+                if batches.send_partial().await.is_err() {
+                    return;
+                }
+                input.next().await
+            };
+            let Some(event) = event else {
+                break;
+            };
+
+            let Ok(PartitionDecision::Route(shard)) = partitioner.partition(&event) else {
+                unreachable!("the shard partitioner routes every event");
+            };
+            if batches.push(shard, event).await.is_err() {
+                return;
+            }
+        }
+
+        // The input ended: send what is left.
+        _ = batches.send_partial().await;
+    }
+
+    /// A shard stopped.
+    struct ShardStopped;
+
+    /// The router's batch for each shard.
+    struct ShardBatches {
+        senders: Vec<mpsc::Sender<Vec<Event>>>,
+        batches: Vec<Vec<Event>>,
+        max_delay: Duration,
+        /// When the router got its first event since it last sent the partial batches, so no
+        /// event in a partial batch is older.
+        oldest: Option<tokio::time::Instant>,
+    }
+
+    impl ShardBatches {
+        fn new(senders: Vec<mpsc::Sender<Vec<Event>>>, max_delay: Duration) -> Self {
+            let batches = senders.iter().map(|_| Vec::new()).collect();
+            Self {
+                senders,
+                batches,
+                max_delay,
+                oldest: None,
+            }
+        }
+
+        /// Adds an event to its shard's batch, and sends the batch once it is full.
+        async fn push(&mut self, shard: usize, event: Event) -> Result<(), ShardStopped> {
+            self.oldest.get_or_insert_with(tokio::time::Instant::now);
+
+            let batch = &mut self.batches[shard];
+            batch.push(event);
+            if batch.len() < BATCH_EVENTS.get() {
+                return Ok(());
+            }
+
+            let full = std::mem::replace(batch, Vec::with_capacity(BATCH_EVENTS.get()));
+            self.senders[shard]
+                .send(full)
+                .await
+                .map_err(|_| ShardStopped)?;
+
+            // `route_pause` sends the partial batches only when its input pauses, which may not
+            // happen under sustained load.
+            if self
+                .oldest
+                .is_some_and(|oldest| oldest.elapsed() >= self.max_delay)
+            {
+                self.send_partial().await?;
+            }
+            Ok(())
+        }
+
+        /// Sends every partial batch, concurrently so that a full shard queue doesn't hold back
+        /// the others.
+        async fn send_partial(&mut self) -> Result<(), ShardStopped> {
+            self.oldest = None;
+
+            let sends = self
+                .senders
+                .iter()
+                .zip(&mut self.batches)
+                .filter(|(_, batch)| !batch.is_empty())
+                .map(|(sender, batch)| sender.send(std::mem::take(batch)));
+
+            future::try_join_all(sends)
+                .await
+                .map(drop)
+                .map_err(|_| ShardStopped)
+        }
     }
 }
 
@@ -1220,6 +1360,50 @@ mod test {
             error.to_string(),
             "Merge strategies with indexes are currently not supported. Path: `nested.msg[0]`"
         );
+    }
+
+    /// BENCH ONLY: the send-on-pause router delivers every event, each group to one shard and in
+    /// arrival order, with an input that pauses between events.
+    #[tokio::test]
+    async fn bench_pause_router_delivers_every_event() {
+        let (input_tx, input_rx) = mpsc::channel(4);
+        let (senders, mut receivers): (Vec<_>, Vec<_>) =
+            (0..4).map(|_| mpsc::channel::<Vec<Event>>(1000)).unzip();
+        let router = tokio::spawn(bench::route_pause(
+            vec![parse_target_path("key").unwrap()],
+            senders,
+            Duration::from_millis(5),
+            ReceiverStream::new(input_rx).boxed(),
+        ));
+        for seq in 0..50_i64 {
+            for key in 0..8_i64 {
+                let mut log = LogEvent::default();
+                log.insert(event_path!("key"), key);
+                log.insert(event_path!("seq"), seq);
+                input_tx.send(log.into()).await.unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(input_tx);
+        router.await.unwrap();
+
+        let mut seen: HashMap<i64, (usize, Vec<i64>)> = HashMap::new();
+        for (shard, rx) in receivers.iter_mut().enumerate() {
+            while let Ok(batch) = rx.try_recv() {
+                for event in batch {
+                    let log = event.as_log();
+                    let key = log.get(event_path!("key")).unwrap().as_integer().unwrap();
+                    let seq = log.get(event_path!("seq")).unwrap().as_integer().unwrap();
+                    let entry = seen.entry(key).or_insert((shard, Vec::new()));
+                    assert_eq!(entry.0, shard, "group {key} on two shards");
+                    entry.1.push(seq);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 8);
+        for (_, seqs) in seen.values() {
+            assert_eq!(*seqs, (0..50).collect::<Vec<_>>());
+        }
     }
 
     #[tokio::test]
